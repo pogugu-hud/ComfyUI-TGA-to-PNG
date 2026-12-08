@@ -1,5 +1,6 @@
 """Convert an uploaded TGA texture into a downloadable PNG."""
 import hashlib
+import io
 import os
 import tempfile
 from pathlib import Path
@@ -71,6 +72,10 @@ class TgaToPng:
             return {"ui": {"text": [upload]}, "result": (ExecutionBlocker(None), ExecutionBlocker(None), "", upload)}
 
         source = input_path(image)
+        return self.convert_source(source, source.name, prefix, upload)
+
+    @staticmethod
+    def convert_source(source, filename, prefix, upload):
         output = Path(folder_paths.get_output_directory()).resolve()
         prefix_dir = output / "tga-png"
         prefix_dir.mkdir(parents=True, exist_ok=True)
@@ -90,7 +95,7 @@ class TgaToPng:
                 directory.mkdir(exist_ok=True)
                 if directory.resolve().parent != prefix_dir:
                     raise ValueError("Invalid texture output directory")
-                target = directory / source.with_suffix(".png").name
+                target = directory / Path(filename).with_suffix(".png").name
                 os.replace(candidate, target)
             rgb = np.asarray(texture.convert("RGB"), dtype=np.float32) / 255.0
             if "A" in texture.getbands():
@@ -104,5 +109,54 @@ class TgaToPng:
                 "result": (torch.from_numpy(rgb).unsqueeze(0), torch.from_numpy(mask).unsqueeze(0), link, upload)}
 
 
-NODE_CLASS_MAPPINGS = {"TgaTextureToPng": TgaToPng}
-NODE_DISPLAY_NAME_MAPPINGS = {"TgaTextureToPng": "TGA to PNG / TGA 贴图转 PNG"}
+class TgaFileToPng:
+    CATEGORY = "image/convert"
+    FUNCTION = "convert"
+    OUTPUT_NODE = True
+    RETURN_TYPES = ("IMAGE", "MASK", "STRING")
+    RETURN_NAMES = ("image", "mask", "png_file")
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {"required": {"file": ("*", {"forceInput": True})},
+                "hidden": {"prompt": "PROMPT", "unique_id": "UNIQUE_ID"}}
+
+    @classmethod
+    def IS_CHANGED(cls, **kwargs):
+        # A file loader can overwrite the same selected filename between runs.
+        return float("nan")
+
+    def convert(self, file, prompt=None, unique_id=None):
+        # BAFileLoad also previews its selection as text or media. Use its actual
+        # submitted filename when available so file types without a preview work.
+        graph = prompt or {}
+        link = graph.get(str(unique_id), {}).get("inputs", {}).get("file")
+        if isinstance(link, (list, tuple)) and len(link) == 2:
+            loader = graph.get(str(link[0]), {})
+            selected = loader.get("inputs", {}).get("file")
+            if loader.get("class_type") == "BAFileLoad" and isinstance(selected, str) and selected:
+                file = selected
+
+        if isinstance(file, dict):
+            file = Path(file.get("subfolder") or "") / (file.get("filename") or file.get("name") or "")
+        if isinstance(file, (bytes, bytearray, memoryview)):
+            source, filename = io.BytesIO(file), "texture.tga"
+        elif isinstance(file, (str, os.PathLike)):
+            source = input_path(os.fspath(file).removesuffix(" [input]"))
+            filename = source.name
+        else:
+            raise ValueError("请将上传 TGA 的文件节点连接到 file 输入口")
+
+        saved = TgaToPng.convert_source(source, filename, "", "")
+        entry = saved["ui"]["images"][0]
+        # LoadImage resolves ComfyUI's [output] suffix on the same worker.
+        png_file = f'{entry["subfolder"]}/{entry["filename"]} [output]'
+        image, mask = saved["result"][:2]
+        return {"ui": {"images": [entry]}, "result": (image, mask, png_file)}
+
+
+NODE_CLASS_MAPPINGS = {"TgaTextureToPng": TgaToPng, "TgaFileToPng": TgaFileToPng}
+NODE_DISPLAY_NAME_MAPPINGS = {
+    "TgaTextureToPng": "TGA to PNG / TGA 贴图转 PNG",
+    "TgaFileToPng": "TGA File to PNG / TGA 文件转 PNG",
+}
